@@ -175,8 +175,11 @@ class Config(object):
     # running for long time and beyond their expiration date, as well as removing
     # expired labs
     ENABLE_LAB_SCHED_MANAGER = os.getenv("ENABLE_LAB_SCHED_MANAGER", "True") == "True"
-    LAB_EXPIRATION_WARN_SEC = 48*60*60
-    LAB_EXPIRATION_TOLERANACE_SEC = 48*60*60
+    # Days an expired lab instance is kept before being removed. During this
+    # period users are alerted (once per run of notify-expiring-labs, meant to
+    # be daily). Minimum of 1 day so the tolerance is never shorter than the
+    # alert interval, i.e., no lab is removed without a prior alert.
+    LAB_EXPIRATION_TOLERANCE_DAYS = max(1, int(os.getenv("LAB_EXPIRATION_TOLERANCE_DAYS", "2")))
 
     # Reverse-proxy vhost domain. When set, service links in the Lab Instance
     # view are probed against "{port}-{service-name}.{PROXY_DOMAIN}" and swapped
