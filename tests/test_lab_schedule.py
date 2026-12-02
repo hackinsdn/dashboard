@@ -54,8 +54,7 @@ from apps.audit_mixin import utcnow  # noqa: E402
 
 flask_app.config["TESTING"] = True
 
-WARN = app_config.LAB_EXPIRATION_WARN_SEC
-TOL = app_config.LAB_EXPIRATION_TOLERANACE_SEC
+TOL = app_config.LAB_EXPIRATION_TOLERANCE_DAYS * 24 * 60 * 60
 
 
 # --- fixtures ----------------------------------------------------------
@@ -83,10 +82,15 @@ def ids(app):
 
     user = Users(username="ls_user", password="p", email="ls_user@test.local", category="student")
     noemail = Users(username="ls_noemail", password="p", email="", category="student")
+    # no username given: gets the auto-generated "user-<uid>"
+    autoname = Users(password="p", email="ls_autoname@test.local", category="student")
     lab = Labs(title="Ls Lab", description="scheduled lab")
-    db.session.add_all([user, noemail, lab])
+    db.session.add_all([user, noemail, autoname, lab])
     db.session.commit()
-    return {"user_id": user.id, "user_email": user.email, "noemail_id": noemail.id, "lab_id": lab.id}
+    return {
+        "user_id": user.id, "user_email": user.email, "noemail_id": noemail.id,
+        "autoname_id": autoname.id, "autoname_email": autoname.email, "lab_id": lab.id,
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -122,10 +126,10 @@ def k8s_calls(monkeypatch):
 
 
 # --- helpers -----------------------------------------------------------
-def make_instance(ids, expiration_ts, user_id=None, is_deleted=False):
+def make_instance(ids, expiration_ts, user_id=None, is_deleted=False, lab_id=None):
     inst = LabInstances(
         user_id=user_id if user_id is not None else ids["user_id"],
-        lab_id=ids["lab_id"],
+        lab_id=lab_id or ids["lab_id"],
         is_deleted=is_deleted,
         expiration_ts=expiration_ts,
     )
@@ -142,34 +146,104 @@ def now_ts():
 # --- alert_expiring_labs ------------------------------------------------
 class TestAlertExpiringLabs:
     def test_no_send_when_send_email_false(self, app, ids, mail_outbox):
-        make_instance(ids, expiration_ts=now_ts() + 3600)  # expiring within 48h
+        make_instance(ids, expiration_ts=now_ts() - 3600)  # expired, within tolerance
         lab_schedule.alert_expiring_labs(flask_app, send_email=False)
         assert mail_outbox == []
 
-    def test_sends_to_user_with_email(self, app, ids, mail_outbox):
-        make_instance(ids, expiration_ts=now_ts() + 3600)
+    def test_sends_for_expired_within_tolerance(self, app, ids, mail_outbox):
+        exp = now_ts() - 3600
+        make_instance(ids, expiration_ts=exp)
         lab_schedule.alert_expiring_labs(flask_app, send_email=True)
         assert len(mail_outbox) == 1
-        assert mail_outbox[0].recipients == [ids["user_email"]]
+        msg = mail_outbox[0]
+        assert msg.recipients == [ids["user_email"]]
+        expired_at = lab_schedule._fmt_ts(exp)
+        removal_at = lab_schedule._fmt_ts(exp + TOL)
+        assert f"has expired at {expired_at}" in msg.body
+        assert f"will be removed at {removal_at}" in msg.body
+        assert expired_at in msg.html and removal_at in msg.html
+        assert "Ls Lab" in msg.body
+
+    def test_not_yet_expired_not_alerted(self, app, ids, mail_outbox):
+        make_instance(ids, expiration_ts=now_ts() + 3600)
+        lab_schedule.alert_expiring_labs(flask_app, send_email=True)
+        assert mail_outbox == []
+
+    def test_beyond_tolerance_not_alerted(self, app, ids, mail_outbox):
+        # past the tolerance it belongs to run_delete_expired_labs
+        make_instance(ids, expiration_ts=now_ts() - TOL - 60)
+        lab_schedule.alert_expiring_labs(flask_app, send_email=True)
+        assert mail_outbox == []
+
+    def test_greets_custom_username(self, app, ids, mail_outbox):
+        make_instance(ids, expiration_ts=now_ts() - 3600)
+        lab_schedule.alert_expiring_labs(flask_app, send_email=True)
+        assert mail_outbox[0].body.startswith("Hello ls_user,")
+        assert "Hello ls_user," in mail_outbox[0].html
+
+    def test_greets_auto_username_by_email(self, app, ids, mail_outbox):
+        make_instance(ids, expiration_ts=now_ts() - 3600, user_id=ids["autoname_id"])
+        lab_schedule.alert_expiring_labs(flask_app, send_email=True)
+        assert len(mail_outbox) == 1
+        assert mail_outbox[0].body.startswith(f"Hello {ids['autoname_email']},")
+        assert "Hello user-" not in mail_outbox[0].html
 
     def test_no_send_for_user_without_email(self, app, ids, mail_outbox):
-        make_instance(ids, expiration_ts=now_ts() + 3600, user_id=ids["noemail_id"])
+        make_instance(ids, expiration_ts=now_ts() - 3600, user_id=ids["noemail_id"])
         lab_schedule.alert_expiring_labs(flask_app, send_email=True)
         assert mail_outbox == []
 
     def test_missing_user_is_skipped(self, app, ids, mail_outbox):
-        make_instance(ids, expiration_ts=now_ts() + 3600, user_id=999999)
+        make_instance(ids, expiration_ts=now_ts() - 3600, user_id=999999)
         lab_schedule.alert_expiring_labs(flask_app, send_email=True)
         assert mail_outbox == []
 
-    def test_far_future_not_alerted(self, app, ids, mail_outbox):
-        make_instance(ids, expiration_ts=now_ts() + WARN + 100000)
+    def test_deleted_user_is_skipped(self, app, ids, mail_outbox):
+        user = db.session.get(Users, ids["user_id"])
+        user.is_deleted = True
+        db.session.commit()
+        try:
+            make_instance(ids, expiration_ts=now_ts() - 3600)
+            lab_schedule.alert_expiring_labs(flask_app, send_email=True)
+            assert mail_outbox == []
+        finally:
+            user.is_deleted = False
+            db.session.commit()
+
+    def test_missing_lab_does_not_abort(self, app, ids, mail_outbox):
+        orphan = make_instance(ids, expiration_ts=now_ts() - 3600, lab_id="ls-missing-lab")
+        try:
+            make_instance(ids, expiration_ts=now_ts() - 3600)
+            lab_schedule.alert_expiring_labs(flask_app, send_email=True)
+            assert len(mail_outbox) == 2
+            assert any("ls-missing-lab" in m.body for m in mail_outbox)
+        finally:
+            db.session.delete(orphan)
+            db.session.commit()
+
+    def test_send_failure_does_not_abort(self, app, ids, mail_outbox, monkeypatch):
+        calls = []
+
+        class FlakyMail:
+            def __init__(self, app):
+                pass
+
+            def send(self, msg):
+                calls.append(msg)
+                if len(calls) == 1:
+                    raise RuntimeError("SMTP down")
+                mail_outbox.append(msg)
+
+        monkeypatch.setattr(lab_schedule, "Mail", FlakyMail)
+        make_instance(ids, expiration_ts=now_ts() - 3600)
+        make_instance(ids, expiration_ts=now_ts() - 7200, user_id=ids["autoname_id"])
         lab_schedule.alert_expiring_labs(flask_app, send_email=True)
-        assert mail_outbox == []
+        assert len(calls) == 2
+        assert len(mail_outbox) == 1
 
     def test_none_expiration_and_deleted_excluded(self, app, ids, mail_outbox):
         make_instance(ids, expiration_ts=None)  # no expiration set
-        make_instance(ids, expiration_ts=now_ts() + 3600, is_deleted=True)  # already gone
+        make_instance(ids, expiration_ts=now_ts() - 3600, is_deleted=True)  # already gone
         lab_schedule.alert_expiring_labs(flask_app, send_email=True)
         assert mail_outbox == []
 
@@ -223,3 +297,26 @@ class TestRunDeleteExpiredLabs:
 
         db.session.refresh(inst)
         assert inst.is_deleted is False
+
+
+    def test_commit_failure_is_rolled_back(self, app, ids, k8s_calls, monkeypatch):
+        # a failed commit must be rolled back, otherwise its pending change
+        # leaks into (or breaks) the next instance's commit in the same run
+        real_commit = db.session.commit
+        calls = []
+
+        def flaky_commit():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("db unavailable")
+            real_commit()
+
+        a = make_instance(ids, expiration_ts=now_ts() - TOL - 3600)
+        b = make_instance(ids, expiration_ts=now_ts() - TOL - 7200)
+        monkeypatch.setattr(lab_schedule.db.session, "commit", flaky_commit)
+        lab_schedule.run_delete_expired_labs(flask_app)
+        monkeypatch.undo()
+
+        db.session.refresh(a)
+        db.session.refresh(b)
+        assert sorted([a.is_deleted, b.is_deleted]) == [False, True]

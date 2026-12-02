@@ -149,7 +149,7 @@ used to run the server:
 
 | Command | Purpose | Suggested schedule |
 | --- | --- | --- |
-| `flask --app run.py cli notify-expiring-labs --send-email` | E-mail users whose lab instances are about to expire | every 30 min |
+| `flask --app run.py cli notify-expiring-labs --send-email` | E-mail users whose lab instances have expired and are pending removal (within `LAB_EXPIRATION_TOLERANCE_DAYS`) | once a day |
 | `flask --app run.py cli remove-expired-labs` | Delete lab instances past their expiration tolerance | every 10 min |
 | `flask --app run.py cli flush-support-emails` | Send **batched** support-chat notifications to the support inbox | every 2–5 min |
 | `flask --app run.py cli sync-pre-approved-users` | Backfill group memberships from the groups' pre-approved e-mail lists | on demand / daily |
